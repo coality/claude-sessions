@@ -1,0 +1,746 @@
+#!/usr/bin/env bash
+# claude-sessions — un parc d'instances Claude Code, une par projet, dans tmux.
+#
+# Une session tmux, une fenêtre par projet, une instance Claude Code par fenêtre,
+# lancée dans le répertoire du projet. Le cloisonnement des contextes vient du
+# répertoire de travail : Claude Code range l'historique par cwd.
+#
+# Configuration : ~/.config/claude-sessions/config.json  (voir : claude-sessions doc)
+# Licence MIT.
+set -euo pipefail
+
+CONFIG="${CLAUDE_SESSIONS_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-sessions/config.json}"
+SELF="$(basename "$0")"
+
+# ── Chargement de la configuration ───────────────────────────────────────────
+# Valeurs par défaut ; la config JSON les remplace ; les variables d'environnement
+# ont le dernier mot (pratique pour tester sans toucher au parc réel).
+SESSION=claude
+CLAUDE_BIN_CFG=claude
+CLAUDE_ARGS="--permission-mode auto"
+REMOTE_CONTROL=1
+GRACE_TIMEOUT=20
+AUTO_TRUST=1
+CFG_DIR="$HOME/.claude"
+CJSON="$HOME/.claude.json"
+PROJECTS=()
+
+emit_config() {
+  CS_CONFIG="$CONFIG" python3 <<'PYEOF'
+import json, os, shlex, sys
+
+path = os.environ["CS_CONFIG"]
+try:
+    with open(path, encoding="utf-8") as fh:
+        cfg = json.load(fh)
+except FileNotFoundError:
+    cfg = {}
+except ValueError as e:
+    sys.stderr.write("Configuration illisible (%s) : %s\n" % (path, e))
+    sys.exit(1)
+if not isinstance(cfg, dict):
+    sys.stderr.write("Configuration invalide (%s) : objet JSON attendu.\n" % path)
+    sys.exit(1)
+
+def expand(p):
+    return os.path.abspath(os.path.expanduser(os.path.expandvars(str(p))))
+
+out = []
+out.append(("SESSION", str(cfg.get("session", "claude"))))
+out.append(("BIN", str(cfg.get("claudeBin", "claude"))))
+args = cfg.get("claudeArgs", ["--permission-mode", "auto"])
+if isinstance(args, str):
+    args = shlex.split(args)
+out.append(("ARGS", " ".join(shlex.quote(str(a)) for a in args)))
+out.append(("RC", "1" if cfg.get("remoteControl", True) else "0"))
+out.append(("GRACE", str(int(cfg.get("graceTimeout", 20)))))
+out.append(("AUTOTRUST", "1" if cfg.get("autoTrust", True) else "0"))
+out.append(("CFGDIR", expand(cfg.get("claudeConfigDir", "~/.claude"))))
+out.append(("CJSON", expand(cfg.get("claudeJson", "~/.claude.json"))))
+
+seen_names, seen_dirs = set(), set()
+for entry in cfg.get("projects", []) or []:
+    if isinstance(entry, str):            # forme courte : "~/code/app" → nom = basename
+        name, d = os.path.basename(expand(entry)), entry
+    else:
+        name, d = entry.get("name"), entry.get("dir")
+    if not name or not d:
+        sys.stderr.write("Projet ignoré (name/dir manquant) : %r\n" % (entry,))
+        continue
+    name, d = str(name), expand(d)
+    if any(c in name for c in " \t|"):
+        sys.stderr.write("Projet ignoré (nom invalide) : %r\n" % name)
+        continue
+    if name in seen_names or d in seen_dirs:
+        sys.stderr.write("Projet ignoré (doublon) : %s\n" % name)
+        continue
+    seen_names.add(name); seen_dirs.add(d)
+    out.append(("PROJECT", "%s\t%s" % (name, d)))
+
+sys.stdout.write("".join("%s\t%s\n" % kv for kv in out))
+PYEOF
+}
+
+load_config() {
+  local line key val name dir
+  while IFS=$'\t' read -r key val name dir; do
+    case "$key" in
+      SESSION)   SESSION="$val" ;;
+      BIN)       CLAUDE_BIN_CFG="$val" ;;
+      ARGS)      CLAUDE_ARGS="$val" ;;
+      RC)        REMOTE_CONTROL="$val" ;;
+      GRACE)     GRACE_TIMEOUT="$val" ;;
+      AUTOTRUST) AUTO_TRUST="$val" ;;
+      CFGDIR)    CFG_DIR="$val" ;;
+      CJSON)     CJSON="$val" ;;
+      PROJECT)   PROJECTS+=("$val|$name") ;;   # val=nom, name=répertoire
+    esac
+  done < <(emit_config)
+}
+command -v python3 >/dev/null || { echo "python3 requis (lecture de la configuration JSON)." >&2; exit 1; }
+load_config
+
+# L'environnement l'emporte sur le fichier.
+SESSION="${CLAUDE_TMUX_SESSION:-$SESSION}"
+CLAUDE_BIN="${CLAUDE_BIN:-$CLAUDE_BIN_CFG}"
+PROJECTS_DIR="${CLAUDE_CONFIG_DIR:-$CFG_DIR}/projects"
+CLAUDE_JSON="${CLAUDE_JSON:-$CJSON}"
+GRACE_TIMEOUT="${CLAUDE_GRACE_TIMEOUT:-$GRACE_TIMEOUT}"
+AUTO_TRUST="${CLAUDE_AUTO_TRUST:-$AUTO_TRUST}"
+
+usage() {
+  cat <<EOF
+Usage : $SELF <commande> [options]
+
+Commandes
+  init        crée la session tmux et lance une instance Claude par projet
+              (le contexte de chaque projet est repris via --continue)
+  ls          état de chaque fenêtre : active, bloquée, arrêtée + URL Remote Control
+  attach      s'attache à la session (switch-client si on est déjà dans tmux)
+  trust       valide les dialogues « Is this a project you trust ? » en attente
+  stop        arrête proprement toutes les instances, puis ferme la session tmux
+  reload      stop puis init — chaque projet reprend là où il s'était arrêté
+  add-project <nom> <répertoire>
+              ajoute le projet à la configuration, lui pré-accorde la confiance et,
+              si le parc tourne, ouvre sa fenêtre tout de suite (pas de reload)
+  remove-project <nom>
+              arrête l'instance, ferme sa fenêtre et retire le projet de la config
+              (répertoire, historique et flag de confiance conservés)
+  config      affiche la configuration ; --init crée un fichier d'exemple
+  doc         documentation complète (modèle, fichiers touchés, pièges)
+  help        cette aide
+
+Sans commande : attache la session si elle existe, sinon fait un init.
+
+Options
+  -d, --detach   (init/reload) ne pas s'attacher à la fin
+  -f, --fresh    (init/reload) repartir d'un contexte neuf, sans --continue
+  --now          (stop/reload/remove-project) ne pas attendre la sortie propre
+  --no-trust     (init/reload/add-project) ne pas pré-accorder la confiance
+
+Configuration : $CONFIG
+Environnement : CLAUDE_SESSIONS_CONFIG, CLAUDE_TMUX_SESSION, CLAUDE_BIN,
+CLAUDE_CONFIG_DIR, CLAUDE_JSON, CLAUDE_GRACE_TIMEOUT, CLAUDE_AUTO_TRUST
+EOF
+}
+
+doc() {
+  cat <<EOF
+════════════════════════════════════════════════════════════════════════════════
+ $SELF — un parc d'instances Claude Code, une par projet
+════════════════════════════════════════════════════════════════════════════════
+
+MODÈLE
+  Une session tmux, une fenêtre par projet, une instance Claude Code par fenêtre,
+  lancée dans le répertoire du projet :
+
+      claude $CLAUDE_ARGS --rc <nom-fenêtre> [--continue]
+
+  Le cloisonnement vient du répertoire de travail : Claude Code range l'historique
+  dans <config>/projects/<slug-du-cwd>/*.jsonl (slug = cwd, tout caractère non
+  alphanumérique remplacé par « - »). Un cwd distinct par projet = contexte,
+  mémoire et CLAUDE.md distincts. Aucune instance ne voit le contexte des autres.
+
+  --rc publie la session sur https://claude.ai/code (Remote Control) sous le nom
+  de la fenêtre : on reprend n'importe quel projet depuis le web ou le téléphone.
+
+  Chaque fenêtre exécute « claude … ; exec \$SHELL » : si Claude s'arrête, la
+  fenêtre et son scrollback survivent, et « !! » relance la même commande.
+
+CONFIGURATION  ($CONFIG)
+  {
+    "session": "claude",                     // nom de la session tmux
+    "claudeBin": "claude",                   // binaire (ou chemin absolu)
+    "claudeArgs": ["--permission-mode", "auto"],
+    "remoteControl": true,                   // ajoute --rc <nom>
+    "graceTimeout": 20,                      // attente max à l'arrêt, secondes
+    "autoTrust": true,                       // pré-accorde le dialogue de confiance
+    "claudeConfigDir": "~/.claude",
+    "claudeJson": "~/.claude.json",
+    "projects": [
+      { "name": "app",  "dir": "~/code/app" },
+      "~/code/autre"                         // forme courte : nom = basename
+    ]
+  }
+  L'ordre des projets = l'ordre des fenêtres. « claude-sessions config --init »
+  écrit un fichier d'exemple. Les variables d'environnement écrasent le fichier.
+
+CYCLE DE VIE
+      init  ──►  parc en marche  ──►  stop  ──►  (plus rien)
+                       ▲                 │
+                       └──── reload ◄────┘        reload = stop + init
+
+  init    ne fait rien si la session existe déjà (on ne veut pas perdre les
+          contextes en cours) — passer par reload pour un vrai cycle.
+  reload  chaque projet redémarre avec --continue : la conversation reprend là
+          où elle s'était arrêtée. -f/--fresh pour repartir de zéro.
+  stop    Échap + double Ctrl-C dans chaque pane, puis /exit et SIGTERM pour les
+          récalcitrants, attente de la fin réelle des process, puis kill-session.
+          --now saute la partie polie.
+
+LE PIÈGE DU DIALOGUE DE CONFIANCE
+  Depuis Claude Code 2.1, la 1re ouverture d'un répertoire inconnu affiche
+  « Is this a project you trust ? » et l'instance RESTE FIGÉE dessus : rien ne
+  démarre, aucune session n'est publiée, donc le projet est INVISIBLE sur
+  claude.ai/code — sans le moindre message d'erreur.
+
+  init règle ça tout seul, en deux temps :
+    1. avant lancement, hasTrustDialogAccepted est inscrit dans ~/.claude.json
+       pour les seuls répertoires listés dans la configuration (sauvegarde .bak,
+       écriture atomique). C'est fait pendant que le parc est éteint, sinon une
+       instance vivante réécrirait le fichier par-dessus.
+    2. après lancement, tout dialogue résiduel est validé automatiquement.
+  --no-trust (ou autoTrust:false / CLAUDE_AUTO_TRUST=0) désactive les deux ;
+  « trust » rejoue la seconde étape à la demande sur un parc déjà en marche.
+
+FICHIERS TOUCHÉS
+  $CONFIG
+  ~/.claude.json                      flag de confiance par projet (+ .bak)
+  <config>/projects/<slug>/*.jsonl    historiques, lus pour décider du --continue
+  /tmp/<session>-{stop,reload}.log    sortie des commandes relancées en détaché
+
+PIÈGES CONNUS (appris à la dure)
+  • stop/reload depuis une fenêtre DE la session se tueraient eux-mêmes avant
+    d'avoir relancé : le script se ré-exécute en setsid détaché, sortie dans
+    /tmp/<session>-<cmd>.log, et le client tmux est éjecté le temps du cycle.
+  • #{pane_current_command} MENT : il affiche « bash » pour des fenêtres où
+    Claude tourne. L'état réel se lit sur la présence d'un processus enfant du
+    pane (« claude … ; exec \$SHELL » ⇒ plus d'enfant = plus de Claude).
+  • kill-session envoie SIGHUP, ce qui peut couper Claude avant l'écriture de son
+    historique : d'où le Ctrl-C / /exit / SIGTERM avant, et l'attente de la fin.
+  • ls lit l'URL Remote Control dans le scrollback du pane. « — » veut dire que la
+    bannière de démarrage n'est plus à l'écran (une instance qui a beaucoup
+    travaillé l'a fait défiler) OU que l'instance n'a pas encore publié : ce n'est
+    pas en soi le signe d'un problème — c'est ÉTAT qui fait foi.
+  • add-project/remove-project réécrivent la config JSON (sauvegarde .bak,
+    écriture atomique) : les commentaires éventuels du fichier seraient perdus.
+
+TESTER SANS TOUCHER AU PARC RÉEL
+  CLAUDE_SESSIONS_CONFIG=/tmp/test.json CLAUDE_TMUX_SESSION=claudetest \\
+  CLAUDE_JSON=/tmp/claude.json.copie CLAUDE_BIN=/tmp/faux-claude $SELF init -d
+EOF
+}
+
+# ── Parsing ──────────────────────────────────────────────────────────────────
+ARGS=("$@")
+CMD=""
+POSITIONAL=()
+DETACH=0
+FRESH=0
+GRACE=1
+CONFIG_INIT=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    init|ls|list|attach|trust|stop|reload|doc|help|config|add-project|add|remove-project|rm-project|remove)
+      if [ -n "$CMD" ]; then echo "Une seule commande à la fois (déjà : $CMD)." >&2; exit 1; fi
+      CMD="$1" ;;
+    -d|--detach) DETACH=1 ;;
+    -f|--fresh)  FRESH=1 ;;
+    --now)       GRACE=0 ;;
+    --no-trust)  AUTO_TRUST=0 ;;
+    --init)      CONFIG_INIT=1 ;;
+    -h|--help)   CMD="help" ;;
+    *)           if [ -n "$CMD" ]; then POSITIONAL+=("$1")
+                 else echo "Argument inconnu : $1 (voir : $SELF help)" >&2; exit 1; fi ;;
+  esac
+  shift
+done
+case "$CMD" in
+  list)                CMD=ls ;;
+  add)                 CMD=add-project ;;
+  rm-project|remove)   CMD=remove-project ;;
+  "")                  CMD=auto ;;
+esac
+
+command -v tmux >/dev/null || { echo "tmux introuvable." >&2; exit 1; }
+
+# ── Helpers ──────────────────────────────────────────────────────────────────
+has_session() { tmux has-session -t "$SESSION" 2>/dev/null; }
+
+attach_session() {
+  has_session || { echo "Aucune session '$SESSION' (lancer : $SELF init)." >&2; exit 1; }
+  if [ -n "${TMUX:-}" ]; then tmux switch-client -t "$SESSION"
+  else tmux attach-session -t "$SESSION"; fi
+}
+
+in_target_session() {
+  [ -n "${TMUX:-}" ] && [ "$(tmux display-message -p '#S' 2>/dev/null || true)" = "$SESSION" ]
+}
+
+panes() { tmux list-panes -s -t "$SESSION" -F "$1" 2>/dev/null; }
+
+# printf %-Ns pade en OCTETS : « ÉTAT » ou « arrêtée » décaleraient les colonnes.
+pad() {
+  local str="$1" width="$2" n
+  n=$(( width - ${#str} )); if [ "$n" -lt 0 ]; then n=0; fi
+  printf '%s%*s' "$str" "$n" ''
+}
+row() { printf '  %s%s%s%s\n' "$(pad "$1" 4)" "$(pad "$2" 12)" "$(pad "$3" 24)" "$4"; }
+
+# Un pane dont le process a encore un enfant = Claude tourne toujours (le wrapper
+# fait « claude … ; exec $SHELL », donc plus d'enfant = plus de Claude).
+pane_busy() { pgrep -P "$1" >/dev/null 2>&1; }
+claude_still_running() {
+  local pid
+  while read -r pid; do
+    if [ -n "$pid" ] && pane_busy "$pid"; then return 0; fi
+  done < <(panes '#{pane_pid}')
+  return 1
+}
+
+pane_awaits_trust() {
+  tmux capture-pane -p -t "$1" -S -40 2>/dev/null | grep -q "I trust this folder"
+}
+
+# Vrai (0) tant que la confiance n'est PAS accordée à ce répertoire. Fichier absent
+# ou illisible = rien n'a jamais été accordé : on répond « en attente », jamais
+# l'inverse (se tromper dans ce sens ne coûte qu'un avertissement, l'autre laisse
+# une instance figée sans que personne ne le sache).
+trust_pending() {
+  [ -r "$CLAUDE_JSON" ] || return 0
+  CJ="$CLAUDE_JSON" DIR="$1" python3 -c '
+import json, os, sys
+try:
+    p = json.load(open(os.environ["CJ"])).get("projects", {}) or {}
+except Exception:
+    sys.exit(0)
+sys.exit(0 if not (p.get(os.environ["DIR"]) or {}).get("hasTrustDialogAccepted") else 1)
+' 2>/dev/null
+}
+
+send_all_panes() {
+  local key pane
+  while read -r pane; do
+    [ -n "$pane" ] || continue
+    for key in "$@"; do tmux send-keys -t "$pane" "$key" 2>/dev/null || true; done
+  done < <(panes '#{pane_id}')
+}
+
+term_children() {
+  local pid kid
+  while read -r pid; do
+    [ -n "$pid" ] || continue
+    for kid in $(pgrep -P "$pid" 2>/dev/null); do kill -TERM "$kid" 2>/dev/null || true; done
+  done < <(panes '#{pane_pid}')
+}
+
+# Arrêt propre d'UN pane (même stratégie que stop, à l'échelle d'une fenêtre).
+stop_pane() {
+  local pane="$1" pid="$2" waited=0
+  if [ "$GRACE" -eq 0 ]; then return 0; fi
+  tmux send-keys -t "$pane" Escape 2>/dev/null || true
+  tmux send-keys -t "$pane" C-c 2>/dev/null || true
+  tmux send-keys -t "$pane" C-c 2>/dev/null || true
+  while pane_busy "$pid" && [ "$waited" -lt "$GRACE_TIMEOUT" ]; do
+    sleep 1; waited=$((waited + 1))
+    if [ "$waited" -eq $(( GRACE_TIMEOUT / 2 )) ]; then
+      tmux send-keys -t "$pane" Escape 2>/dev/null || true
+      tmux send-keys -t "$pane" "/exit" Enter 2>/dev/null || true
+      sleep 2
+      if pane_busy "$pid"; then pkill -TERM -P "$pid" 2>/dev/null || true; fi
+    fi
+  done
+  if pane_busy "$pid"; then return 1; fi
+  return 0
+}
+
+# Pré-accorde la confiance aux répertoires configurés (et à eux seuls) : sans ça,
+# Claude reste figé sur son dialogue et ne publie aucune session Remote Control.
+ensure_trust() {
+  [ "$AUTO_TRUST" -eq 1 ] || return 0
+  local entry dir dirs=()
+  for entry in "${PROJECTS[@]}"; do dir="${entry#*|}"; if [ -d "$dir" ]; then dirs+=("$dir"); fi; done
+  [ "${#dirs[@]}" -gt 0 ] || return 0
+  CJ="$CLAUDE_JSON" python3 - "${dirs[@]}" <<'PYEOF'
+import json, os, sys, tempfile
+path = os.environ["CJ"]
+try:
+    raw = open(path, encoding="utf-8").read()
+    data = json.loads(raw)
+except FileNotFoundError:
+    raw, data = "", {}
+except Exception as e:
+    print("  ⚠ %s illisible (%s) : confiance non pré-accordée." % (path, e.__class__.__name__))
+    sys.exit(0)
+
+projects = data.setdefault("projects", {})
+changed = []
+for d in sys.argv[1:]:
+    entry = projects.setdefault(d, {})
+    if not entry.get("hasTrustDialogAccepted"):
+        entry["hasTrustDialogAccepted"] = True
+        changed.append(d)
+if not changed:
+    sys.exit(0)
+
+indent = 2 if "\n" in raw[:400] else None   # on respecte le style d'origine
+if raw:
+    open(path + ".bak", "w", encoding="utf-8").write(raw)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".claude.json.")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=indent, ensure_ascii=False)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+except Exception:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+    raise
+print("  🔓 confiance pré-accordée : " + ", ".join(os.path.basename(d.rstrip("/")) or d for d in changed))
+PYEOF
+}
+
+# Filet de sécurité : si un dialogue apparaît quand même (config écrasée entre-temps,
+# version de Claude différente), on y répond au lieu de laisser l'instance figée.
+settle_trust() {
+  [ "$AUTO_TRUST" -eq 1 ] || return 0
+  local waited=0 pane hit=0 limit="${CLAUDE_SETTLE_SECONDS:-10}"
+  while [ "$waited" -lt "$limit" ]; do
+    sleep 1; waited=$((waited + 1))
+    while read -r pane; do
+      if [ -n "$pane" ] && pane_awaits_trust "$pane"; then
+        tmux send-keys -t "$pane" Enter 2>/dev/null || true
+        hit=$((hit + 1))
+      fi
+    done < <(panes '#{pane_id}')
+    if [ "$hit" -gt 0 ]; then break; fi
+  done
+  if [ "$hit" -gt 0 ]; then echo "  🔓 $hit dialogue(s) de confiance résiduel(s) validé(s)."; fi
+}
+
+# Claude slugifie le cwd en remplaçant tout caractère non alphanumérique par '-'.
+history_exists() {
+  local slug; slug="$(printf '%s' "$1" | sed 's/[^a-zA-Z0-9]/-/g')"
+  compgen -G "$PROJECTS_DIR/$slug/*.jsonl" >/dev/null 2>&1
+}
+
+# Commande de la fenêtre : Claude, puis un shell qui survit à sa sortie.
+build_cmd() {
+  local name="$1" dir="$2" resume="" rc=""
+  if [ "$FRESH" -eq 0 ] && history_exists "$dir"; then resume=" --continue"; fi
+  if [ "$REMOTE_CONTROL" = "1" ]; then rc=" --rc $(printf %q "$name")"; fi
+  printf '%s %s%s%s; echo; echo "[Claude terminé — %s] relancer : !!"; exec %s' \
+    "$(printf %q "$CLAUDE_BIN")" "$CLAUDE_ARGS" "$rc" "$resume" "$name" \
+    "$(printf %q "${SHELL:-/bin/bash}")"
+}
+
+# Réécriture de la config (add/remove) : sauvegarde .bak + écriture atomique.
+write_config() {   # $1 = add|remove, $2 = nom, $3 = répertoire (add)
+  CS_CONFIG="$CONFIG" CS_OP="$1" CS_NAME="$2" CS_DIR="${3:-}" python3 <<'PYEOF'
+import json, os, sys, tempfile
+path, op = os.environ["CS_CONFIG"], os.environ["CS_OP"]
+name, d = os.environ["CS_NAME"], os.environ.get("CS_DIR", "")
+try:
+    raw = open(path, encoding="utf-8").read()
+    cfg = json.loads(raw)
+except FileNotFoundError:
+    raw, cfg = "", {}
+cfg.setdefault("projects", [])
+norm = []
+for e in cfg["projects"]:
+    norm.append({"name": os.path.basename(os.path.abspath(os.path.expanduser(e))), "dir": e}
+                if isinstance(e, str) else e)
+if op == "add":
+    norm.append({"name": name, "dir": d})
+else:
+    norm = [e for e in norm if e.get("name") != name]
+cfg["projects"] = norm
+os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+if raw:
+    open(path + ".bak", "w", encoding="utf-8").write(raw)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".config.json.")
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    json.dump(cfg, fh, indent=2, ensure_ascii=False)
+    fh.write("\n")
+os.replace(tmp, path)
+PYEOF
+}
+
+# ── Commandes ────────────────────────────────────────────────────────────────
+cmd_config() {
+  if [ "$CONFIG_INIT" -eq 1 ]; then
+    if [ -e "$CONFIG" ]; then
+      echo "Configuration déjà présente : $CONFIG"
+    else
+      mkdir -p "$(dirname "$CONFIG")"
+      cat > "$CONFIG" <<'EOF'
+{
+  "session": "claude",
+  "claudeBin": "claude",
+  "claudeArgs": ["--permission-mode", "auto"],
+  "remoteControl": true,
+  "graceTimeout": 20,
+  "autoTrust": true,
+  "projects": []
+}
+EOF
+      echo "Configuration créée : $CONFIG"
+      echo "Ajouter un projet :  $SELF add-project <nom> <répertoire>"
+    fi
+    return 0
+  fi
+  echo "Configuration : $CONFIG"
+  if [ -r "$CONFIG" ]; then
+    echo "Projets (${#PROJECTS[@]}) :"
+    local entry
+    for entry in "${PROJECTS[@]:-}"; do
+      if [ -n "$entry" ]; then row "" "${entry%%|*}" "" "${entry#*|}"; fi
+    done
+    echo "--- contenu brut ---"; cat "$CONFIG"
+  else
+    echo "  (absente) — créer un modèle : $SELF config --init"
+  fi
+}
+
+cmd_ls() {
+  if [ "${#PROJECTS[@]}" -eq 0 ]; then
+    echo "Aucun projet configuré ($CONFIG)."
+    echo "  $SELF config --init      puis      $SELF add-project <nom> <répertoire>"
+    return 0
+  fi
+  if ! has_session; then
+    echo "Session '$SESSION' : absente."
+    row "" "PROJET" "ÉTAT" "RÉPERTOIRE"
+    local entry name dir
+    for entry in "${PROJECTS[@]}"; do
+      name="${entry%%|*}"; dir="${entry#*|}"
+      if   [ ! -d "$dir" ];      then row "" "$name" "répertoire absent" "$dir"
+      elif trust_pending "$dir"; then row "" "$name" "confiance à accorder" "$dir"
+      else                            row "" "$name" "prêt" "$dir"
+      fi
+    done
+    echo "Lancer : $SELF init"
+    return 0
+  fi
+
+  local attached; attached="$( { tmux list-clients -t "$SESSION" 2>/dev/null || true; } | wc -l)"
+  echo "Session '$SESSION' — $(tmux list-windows -t "$SESSION" | wc -l) fenêtre(s), ${attached} client(s) attaché(s)"
+  row "#" "FENÊTRE" "ÉTAT" "REMOTE CONTROL"
+  local idx name pid pane state url
+  while IFS='|' read -r idx name pid pane; do
+    if pane_awaits_trust "$pane";  then state="BLOQUÉE (confiance)"
+    elif pane_busy "$pid";         then state="active"
+    else                                state="arrêtée (shell)"
+    fi
+    url="$(tmux capture-pane -p -t "$pane" -S - 2>/dev/null \
+           | grep -o 'https://claude.ai/code/session_[A-Za-z0-9]*' | tail -1 || true)"
+    [ -n "$url" ] || url="—"
+    row "$idx" "$name" "$state" "$url"
+  done < <(tmux list-panes -s -t "$SESSION" -F '#{window_index}|#{window_name}|#{pane_pid}|#{pane_id}' 2>/dev/null)
+
+  local pending; pending="$(cmd_trust --dry-run)"
+  [ -z "$pending" ] || { echo; echo "$pending"; }
+}
+
+cmd_trust() {
+  local dry=0; if [ "${1:-}" = "--dry-run" ]; then dry=1; fi
+  has_session || { if [ "$dry" -eq 0 ]; then echo "Aucune session '$SESSION'."; fi; return 0; }
+  local idx name pane found=()
+  while IFS='|' read -r idx name pane; do
+    if pane_awaits_trust "$pane"; then found+=("$idx|$name|$pane"); fi
+  done < <(tmux list-panes -s -t "$SESSION" -F '#{window_index}|#{window_name}|#{pane_id}' 2>/dev/null)
+
+  if [ "${#found[@]}" -eq 0 ]; then
+    if [ "$dry" -eq 0 ]; then echo "Aucun dialogue de confiance en attente."; fi
+    return 0
+  fi
+  if [ "$dry" -eq 1 ]; then
+    printf "⏸ %d dialogue(s) de confiance en attente (sessions NON publiées sur claude.ai/code)\n" "${#found[@]}"
+    printf "  débloquer : %s trust\n" "$SELF"
+    return 0
+  fi
+  local f
+  for f in "${found[@]}"; do
+    idx="${f%%|*}"; name="$(printf '%s' "$f" | cut -d'|' -f2)"; pane="${f##*|}"
+    tmux send-keys -t "$pane" Enter 2>/dev/null || true
+    echo "  ✓ $name (fenêtre $idx) — « Yes, I trust this folder » validé"
+  done
+  echo "${#found[@]} instance(s) débloquée(s) ; la session apparaît sur claude.ai/code sous quelques secondes."
+}
+
+cmd_stop() {
+  if ! has_session; then echo "Aucune session '$SESSION' à fermer."; return 0; fi
+  if [ "$GRACE" -eq 1 ]; then
+    echo "Arrêt propre des instances Claude (max ${GRACE_TIMEOUT}s)…"
+    send_all_panes Escape C-c C-c
+    local waited=0 half=$(( GRACE_TIMEOUT / 2 )) nudged=0
+    while claude_still_running && [ "$waited" -lt "$GRACE_TIMEOUT" ]; do
+      sleep 1; waited=$((waited + 1))
+      if [ "$nudged" -eq 0 ] && [ "$waited" -ge "$half" ]; then
+        nudged=1                                   # récalcitrants : /exit puis SIGTERM
+        send_all_panes Escape "/exit" Enter
+        sleep 2
+        if claude_still_running; then term_children; fi
+      fi
+    done
+    if claude_still_running; then echo "  ⚠ encore actif après ${GRACE_TIMEOUT}s — arrêt forcé."
+    else echo "  ✓ toutes les instances ont quitté (${waited}s)."; fi
+  fi
+  tmux kill-session -t "$SESSION" 2>/dev/null || true
+  echo "Session '$SESSION' fermée."
+}
+
+cmd_add_project() {
+  local name="${POSITIONAL[0]:-}" dir="${POSITIONAL[1]:-}" entry idx
+  if [ -z "$name" ] || [ -z "$dir" ]; then
+    echo "Usage : $SELF add-project <nom> <répertoire>" >&2; exit 1
+  fi
+  case "$name" in
+    *[!A-Za-z0-9._-]*) echo "Nom invalide : « $name » (lettres, chiffres, . _ - ; ni espace ni |)." >&2; exit 1 ;;
+  esac
+  dir="$(cd "$dir" 2>/dev/null && pwd -P)" || { echo "Répertoire introuvable : ${POSITIONAL[1]}" >&2; exit 1; }
+  [ -r "$dir" ] || { echo "Répertoire illisible : $dir" >&2; exit 1; }
+  for entry in "${PROJECTS[@]:-}"; do
+    [ -n "$entry" ] || continue
+    if [ "${entry%%|*}" = "$name" ]; then echo "Le nom « $name » est déjà pris (→ ${entry#*|})." >&2; exit 1; fi
+    if [ "${entry#*|}" = "$dir" ];  then echo "Ce répertoire est déjà suivi sous le nom « ${entry%%|*} »." >&2; exit 1; fi
+  done
+
+  write_config add "$name" "$dir" || { echo "Échec d'écriture de $CONFIG (rien modifié)." >&2; exit 1; }
+  echo "  ✓ « $name » → $dir ajouté à $CONFIG"
+
+  PROJECTS+=("$name|$dir")   # pour ensure_trust et le lancement immédiat
+  local pending=0
+  if trust_pending "$dir"; then pending=1; fi
+  ensure_trust
+  if trust_pending "$dir"; then pending=1; else pending=0; fi
+
+  if has_session; then
+    tmux new-window -t "$SESSION" -n "$name" -c "$dir" "$(build_cmd "$name" "$dir")"
+    if [ "$pending" -eq 1 ]; then settle_trust; fi
+    idx="$(tmux list-windows -t "$SESSION" -F '#{window_index} #{window_name}' 2>/dev/null | awk -v n="$name" '$2==n{print $1}' | tail -1)"
+    echo "  ✓ fenêtre ${idx:-?} ouverte, instance lancée — visible sur https://claude.ai/code"
+  else
+    echo "  ℹ parc éteint : le projet démarrera au prochain « $SELF init »."
+  fi
+}
+
+cmd_remove_project() {
+  local name="${POSITIONAL[0]:-}" entry found="" dir idx pane pid
+  if [ -z "$name" ]; then echo "Usage : $SELF remove-project <nom>" >&2; exit 1; fi
+  for entry in "${PROJECTS[@]:-}"; do
+    if [ -n "$entry" ] && [ "${entry%%|*}" = "$name" ]; then found="$entry"; fi
+  done
+  if [ -z "$found" ]; then
+    echo "Projet « $name » inconnu. Projets suivis : $(printf '%s ' "${PROJECTS[@]%%|*}")" >&2; exit 1
+  fi
+  dir="${found#*|}"
+
+  if has_session; then
+    while IFS='|' read -r idx pane pid; do
+      if [ "$(tmux display-message -p -t "$pane" '#{window_name}')" = "$name" ]; then
+        if stop_pane "$pane" "$pid"; then echo "  ✓ instance « $name » arrêtée proprement"
+        else echo "  ⚠ instance « $name » toujours active — fenêtre fermée de force"; fi
+        tmux kill-window -t "$SESSION:$idx" 2>/dev/null || true
+        echo "  ✓ fenêtre $idx fermée"
+      fi
+    done < <(tmux list-panes -s -t "$SESSION" -F '#{window_index}|#{pane_id}|#{pane_pid}' 2>/dev/null)
+  fi
+
+  write_config remove "$name" || { echo "Échec d'écriture de $CONFIG (rien modifié)." >&2; exit 1; }
+  echo "  ✓ « $name » retiré de $CONFIG"
+  echo "  ℹ conservés : l'historique du projet et son flag de confiance. Répertoire inchangé : $dir"
+}
+
+cmd_init() {
+  if has_session; then
+    echo "Session '$SESSION' déjà existante — rien relancé (utiliser : $SELF reload)."
+    cmd_ls
+    return 0
+  fi
+  if [ "${#PROJECTS[@]}" -eq 0 ]; then
+    echo "Aucun projet configuré ($CONFIG)." >&2
+    echo "  $SELF config --init      puis      $SELF add-project <nom> <répertoire>" >&2
+    exit 1
+  fi
+  command -v "$CLAUDE_BIN" >/dev/null || { echo "'$CLAUDE_BIN' introuvable dans le PATH." >&2; exit 1; }
+  ensure_trust
+  local created=0 entry name dir cmd s
+  local skipped=() untrusted=()
+  for entry in "${PROJECTS[@]}"; do
+    name="${entry%%|*}"; dir="${entry#*|}"
+    if [ ! -d "$dir" ]; then skipped+=("$name ($dir absent)"); continue; fi
+    if [ ! -r "$dir" ]; then skipped+=("$name ($dir illisible)"); continue; fi
+    cmd="$(build_cmd "$name" "$dir")"
+    if [ "$created" -eq 0 ]; then
+      tmux new-session -d -s "$SESSION" -n "$name" -c "$dir" "$cmd"
+    else
+      tmux new-window -t "$SESSION" -n "$name" -c "$dir" "$cmd"
+    fi
+    if trust_pending "$dir"; then untrusted+=("$created|$name"); fi
+    created=$((created + 1))
+    case "$cmd" in *--continue*) echo "  ✓ $name → $dir  (contexte repris)" ;;
+                   *)            echo "  ✓ $name → $dir  (nouveau contexte)" ;; esac
+  done
+  [ "$created" -gt 0 ] || { echo "Aucun projet valide, rien à lancer." >&2; exit 1; }
+
+  tmux set-option -t "$SESSION" remain-on-exit on >/dev/null
+  tmux set-option -t "$SESSION" mouse on >/dev/null 2>&1 || true
+  tmux select-window -t "$SESSION:0" 2>/dev/null || true
+
+  echo "Session '$SESSION' : $created instance(s) Claude lancée(s)."
+  for s in "${skipped[@]:-}"; do if [ -n "$s" ]; then echo "  ⚠ ignoré : $s"; fi; done
+  if [ "$REMOTE_CONTROL" = "1" ]; then echo "Remote Control : https://claude.ai/code"; fi
+
+  if [ "${#untrusted[@]}" -gt 0 ] && [ "$AUTO_TRUST" -eq 0 ]; then
+    echo
+    echo "⏸ Dialogue de confiance à valider (--no-trust) — ces instances sont FIGÉES et"
+    echo "  n'apparaîtront pas sur claude.ai/code tant qu'on n'a pas répondu :"
+    for s in "${untrusted[@]}"; do echo "      fenêtre ${s%%|*} · ${s#*|}"; done
+    echo "  Débloquer d'un coup :  $SELF trust"
+  elif [ "${#untrusted[@]}" -gt 0 ]; then
+    settle_trust     # la confiance n'a pas pu être pré-accordée : on surveille
+  fi
+}
+
+# ── Dispatch ─────────────────────────────────────────────────────────────────
+# stop/reload depuis une fenêtre de la session ciblée : on se tuerait soi-même
+# avant d'avoir relancé → on repart en détaché (garde-fou anti-boucle).
+if { [ "$CMD" = stop ] || [ "$CMD" = reload ]; } && in_target_session && [ -z "${_CLAUDE_SESSIONS_REEXEC:-}" ]; then
+  log="/tmp/${SESSION}-${CMD}.log"
+  echo "Lancé depuis la session '$SESSION' — poursuite en détaché (log : $log)."
+  if [ "$CMD" = reload ]; then echo "Réattacher ensuite : tmux attach -t $SESSION"; fi
+  setsid env -u TMUX -u TMUX_PANE _CLAUDE_SESSIONS_REEXEC=1 CLAUDE_TMUX_SESSION="$SESSION" \
+    "$0" "${ARGS[@]}" --detach >"$log" 2>&1 </dev/null &
+  exit 0
+fi
+
+case "$CMD" in
+  help)           usage ;;
+  doc)            doc ;;
+  config)         cmd_config ;;
+  ls)             cmd_ls ;;
+  attach)         attach_session ;;
+  trust)          cmd_trust ;;
+  stop)           cmd_stop ;;
+  add-project)    cmd_add_project ;;
+  remove-project) cmd_remove_project ;;
+  init)           cmd_init
+                  if [ "$DETACH" -eq 1 ]; then echo "Attacher avec : tmux attach -t $SESSION"; else attach_session; fi ;;
+  reload)         cmd_stop; echo; cmd_init
+                  if [ "$DETACH" -eq 1 ]; then echo "Attacher avec : tmux attach -t $SESSION"; else attach_session; fi ;;
+  auto)           if has_session; then attach_session
+                  else cmd_init
+                       if [ "$DETACH" -eq 1 ]; then echo "Attacher avec : tmux attach -t $SESSION"; else attach_session; fi
+                  fi ;;
+esac

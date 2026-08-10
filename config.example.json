@@ -1,0 +1,13 @@
+{
+  "session": "claude",
+  "claudeBin": "claude",
+  "claudeArgs": ["--permission-mode", "auto"],
+  "remoteControl": true,
+  "graceTimeout": 20,
+  "autoTrust": true,
+  "projects": [
+    { "name": "api", "dir": "~/code/api" },
+    { "name": "web", "dir": "~/code/web" },
+    "~/code/infra"
+  ]
+}
