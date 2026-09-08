@@ -104,6 +104,7 @@ load_config
 SESSION="${CLAUDE_TMUX_SESSION:-$SESSION}"
 CLAUDE_BIN="${CLAUDE_BIN:-$CLAUDE_BIN_CFG}"
 PROJECTS_DIR="${CLAUDE_CONFIG_DIR:-$CFG_DIR}/projects"
+SESSIONS_DIR="${CLAUDE_CONFIG_DIR:-$CFG_DIR}/sessions"
 CLAUDE_JSON="${CLAUDE_JSON:-$CJSON}"
 GRACE_TIMEOUT="${CLAUDE_GRACE_TIMEOUT:-$GRACE_TIMEOUT}"
 AUTO_TRUST="${CLAUDE_AUTO_TRUST:-$AUTO_TRUST}"
@@ -118,6 +119,8 @@ Commandes
   ls          état de chaque fenêtre : active, bloquée, arrêtée + URL Remote Control
   attach      s'attache à la session (switch-client si on est déjà dans tmux)
   trust       valide les dialogues « Is this a project you trust ? » en attente
+  rename      réaligne le nom publié sur claude.ai/code avec le nom de la fenêtre,
+              sur un parc en marche (aucune interruption)
   stop        arrête proprement toutes les instances, puis ferme la session tmux
   reload      stop puis init — chaque projet reprend là où il s'était arrêté
   add-project <nom> <répertoire>
@@ -161,8 +164,15 @@ MODÈLE
   alphanumérique remplacé par « - »). Un cwd distinct par projet = contexte,
   mémoire et CLAUDE.md distincts. Aucune instance ne voit le contexte des autres.
 
-  --rc publie la session sur https://claude.ai/code (Remote Control) sous le nom
-  de la fenêtre : on reprend n'importe quel projet depuis le web ou le téléphone.
+  --rc publie la session sur https://claude.ai/code (Remote Control) : on reprend
+  n'importe quel projet depuis le web ou le téléphone.
+
+  Le NOM publié vient de CLAUDE_CODE_SESSION_NAME, positionné à celui de la fenêtre
+  dans la commande. Sans cette variable, Claude dérive un nom du répertoire suivi de
+  deux hexa aléatoires (« miss-tral-e0 », « ovael-1e ») et la liste de claude.ai ne
+  correspond plus au parc. La valeur passée à « --rc <nom> » n'y suffit PAS : elle
+  n'atteint pas l'enregistrement de la session (Claude Code 2.1.226, vérifié). Sur un
+  parc déjà en marche, « $SELF rename » réaligne à chaud via la commande /rename.
 
   Chaque fenêtre exécute « claude … ; exec \$SHELL » : si Claude s'arrête, la
   fenêtre et son scrollback survivent, et « !! » relance la même commande.
@@ -228,10 +238,11 @@ PIÈGES CONNUS (appris à la dure)
     pane (« claude … ; exec \$SHELL » ⇒ plus d'enfant = plus de Claude).
   • kill-session envoie SIGHUP, ce qui peut couper Claude avant l'écriture de son
     historique : d'où le Ctrl-C / /exit / SIGTERM avant, et l'attente de la fin.
-  • ls lit l'URL Remote Control dans le scrollback du pane. « — » veut dire que la
-    bannière de démarrage n'est plus à l'écran (une instance qui a beaucoup
-    travaillé l'a fait défiler) OU que l'instance n'a pas encore publié : ce n'est
-    pas en soi le signe d'un problème — c'est ÉTAT qui fait foi.
+  • ls lit le nom publié et l'URL Remote Control dans <config>/sessions/<pid>.json
+    (que Claude tient à jour, avec la référence tmux de la fenêtre), et retombe sur
+    le scrollback du pane si le fichier manque. « — » = instance qui n'a pas encore
+    publié ; c'est ÉTAT qui fait foi. Un nom publié différent du nom de fenêtre est
+    signalé sous le tableau et se corrige avec « $SELF rename ».
   • add-project/remove-project réécrivent la config JSON (sauvegarde .bak,
     écriture atomique) : les commentaires éventuels du fichier seraient perdus.
 
@@ -251,7 +262,7 @@ GRACE=1
 CONFIG_INIT=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    init|ls|list|attach|trust|stop|reload|doc|help|config|add-project|add|remove-project|rm-project|remove)
+    init|ls|list|attach|trust|rename|stop|reload|doc|help|config|add-project|add|remove-project|rm-project|remove)
       if [ -n "$CMD" ]; then echo "Une seule commande à la fois (déjà : $CMD)." >&2; exit 1; fi
       CMD="$1" ;;
     -d|--detach) DETACH=1 ;;
@@ -288,6 +299,26 @@ in_target_session() {
 }
 
 panes() { tmux list-panes -s -t "$SESSION" -F "$1" 2>/dev/null; }
+
+# Claude enregistre chaque instance dans <config>/sessions/<pid>.json : nom publié,
+# id de session bridge (l'URL claude.ai) et référence tmux « sess:@win.%pane ».
+# C'est la source fiable — le scrollback, lui, finit par faire défiler la bannière.
+registry() {
+  CS_DIR="$SESSIONS_DIR" python3 <<'PYEOF'
+import json, glob, os
+for f in glob.glob(os.path.join(os.environ["CS_DIR"], "*.json")):
+    try:
+        d = json.load(open(f, encoding="utf-8"))
+    except Exception:
+        continue
+    ref = d.get("tmux")
+    if not ref:
+        continue
+    bid = d.get("bridgeSessionId") or ""
+    url = "https://claude.ai/code/" + bid if bid else ""
+    print("%s|%s|%s" % (ref, d.get("name") or "", url))
+PYEOF
+}
 
 # printf %-Ns pade en OCTETS : « ÉTAT » ou « arrêtée » décaleraient les colonnes.
 pad() {
@@ -439,7 +470,12 @@ build_cmd() {
   local name="$1" dir="$2" resume="" rc=""
   if [ "$FRESH" -eq 0 ] && history_exists "$dir"; then resume=" --continue"; fi
   if [ "$REMOTE_CONTROL" = "1" ]; then rc=" --rc $(printf %q "$name")"; fi
-  printf '%s %s%s%s; echo; echo "[Claude terminé — %s] relancer : !!"; exec %s' \
+  # CLAUDE_CODE_SESSION_NAME : nom exact de la session (claude.ai/code, /agents,
+  # pairs). Sans lui, Claude en dérive un du répertoire + 2 hexa aléatoires
+  # (« miss-tral-e0 ») — incohérent avec le nom de la fenêtre. --rc <nom> ne
+  # suffit pas : sa valeur n'atteint pas l'enregistrement de la session.
+  printf 'CLAUDE_CODE_SESSION_NAME=%s %s %s%s%s; echo; echo "[Claude terminé — %s] relancer : !!"; exec %s' \
+    "$(printf %q "$name")" \
     "$(printf %q "$CLAUDE_BIN")" "$CLAUDE_ARGS" "$rc" "$resume" "$name" \
     "$(printf %q "${SHELL:-/bin/bash}")"
 }
@@ -536,20 +572,77 @@ cmd_ls() {
   local attached; attached="$( { tmux list-clients -t "$SESSION" 2>/dev/null || true; } | wc -l)"
   echo "Session '$SESSION' — $(tmux list-windows -t "$SESSION" | wc -l) fenêtre(s), ${attached} client(s) attaché(s)"
   row "#" "FENÊTRE" "ÉTAT" "REMOTE CONTROL"
-  local idx name pid pane state url
-  while IFS='|' read -r idx name pid pane; do
+  local ref rname rurl
+  declare -A REG_NAME=() REG_URL=()
+  while IFS='|' read -r ref rname rurl; do
+    [ -n "$ref" ] || continue
+    REG_NAME["$ref"]="$rname"; REG_URL["$ref"]="$rurl"
+  done < <(registry)
+
+  local idx name pid pane state url published mismatch=()
+  while IFS='|' read -r idx name pid pane ref; do
     if pane_awaits_trust "$pane";  then state="BLOQUÉE (confiance)"
     elif pane_busy "$pid";         then state="active"
     else                                state="arrêtée (shell)"
     fi
-    url="$(tmux capture-pane -p -t "$pane" -S - 2>/dev/null \
-           | grep -o 'https://claude.ai/code/session_[A-Za-z0-9]*' | tail -1 || true)"
+    url="${REG_URL[$ref]:-}"
+    if [ -z "$url" ]; then
+      url="$(tmux capture-pane -p -t "$pane" -S - 2>/dev/null \
+             | grep -o 'https://claude.ai/code/session_[A-Za-z0-9]*' | tail -1 || true)"
+    fi
     [ -n "$url" ] || url="—"
+    published="${REG_NAME[$ref]:-}"
+    if [ -n "$published" ] && [ "$published" != "$name" ]; then
+      mismatch+=("$name → $published")
+    fi
     row "$idx" "$name" "$state" "$url"
-  done < <(tmux list-panes -s -t "$SESSION" -F '#{window_index}|#{window_name}|#{pane_pid}|#{pane_id}' 2>/dev/null)
+  done < <(tmux list-panes -s -t "$SESSION" \
+             -F '#{window_index}|#{window_name}|#{pane_pid}|#{pane_id}|#{session_name}:#{window_id}.#{pane_id}' 2>/dev/null)
+
+  if [ "${#mismatch[@]}" -gt 0 ]; then
+    echo
+    printf '⚠ %d instance(s) publiée(s) sous un autre nom que leur fenêtre :\n' "${#mismatch[@]}"
+    printf '    %s\n' "${mismatch[@]}"
+    echo "  Corriger sans rien interrompre : $SELF rename   (ou « /rename <nom> » dans la fenêtre)"
+  fi
 
   local pending; pending="$(cmd_trust --dry-run)"
   [ -z "$pending" ] || { echo; echo "$pending"; }
+}
+
+# Aligne le nom publié (claude.ai/code, /agents, pairs) sur le nom de la fenêtre,
+# sur un parc DÉJÀ en marche : « /rename » est traité par Claude comme une commande
+# locale immédiate — pas de redémarrage, pas de tour de conversation consommé, et le
+# nom est écrit dans le transcript donc « --continue » le conservera.
+cmd_rename() {
+  has_session || { echo "Aucune session '$SESSION'."; return 0; }
+  local ref rname
+  declare -A REG_NAME=()
+  while IFS='|' read -r ref rname _; do
+    [ -n "$ref" ] && REG_NAME["$ref"]="$rname"
+  done < <(registry)
+
+  local idx name pid pane done=0 skipped=0 self; self="${TMUX_PANE:-}"
+  while IFS='|' read -r idx name pid pane ref; do
+    pane_busy "$pid" || { skipped=$((skipped + 1)); continue; }   # plus de Claude : rien à renommer
+    [ "${REG_NAME[$ref]:-}" = "$name" ] && continue               # déjà cohérent
+    if [ "$pane" = "$self" ]; then
+      echo "  ⏭ $name : c'est la fenêtre courante — taper « /rename $name » soi-même."
+      continue
+    fi
+    tmux send-keys -t "$pane" "/rename $name" 2>/dev/null || continue
+    sleep 1
+    tmux send-keys -t "$pane" Enter 2>/dev/null || true
+    done=$((done + 1))
+  done < <(tmux list-panes -s -t "$SESSION" \
+             -F '#{window_index}|#{window_name}|#{pane_pid}|#{pane_id}|#{session_name}:#{window_id}.#{pane_id}' 2>/dev/null)
+
+  sleep 3
+  if [ "$done" -eq 0 ]; then echo "Tous les noms publiés sont déjà cohérents."
+  else printf '✓ %d instance(s) renommée(s).' "$done"
+       [ "$skipped" -eq 0 ] || printf ' %d fenêtre(s) sans instance ignorée(s).' "$skipped"
+       echo; echo "Vérifier : $SELF ls"
+  fi
 }
 
 cmd_trust() {
@@ -732,6 +825,7 @@ case "$CMD" in
   ls)             cmd_ls ;;
   attach)         attach_session ;;
   trust)          cmd_trust ;;
+  rename)         cmd_rename ;;
   stop)           cmd_stop ;;
   add-project)    cmd_add_project ;;
   remove-project) cmd_remove_project ;;

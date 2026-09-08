@@ -1,2 +1,12 @@
 *.bak
 .cs.*
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+__pycache__/
+*.pyc
+node_modules/
+.file_hashes.json
+*.log

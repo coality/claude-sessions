@@ -124,6 +124,9 @@ is "$(wc -l < "$TMP/launch.log" | tr -d ' ')" "2"
 t "la commande lancée contient --permission-mode auto et --rc <nom>"
 has "$(startcmd p1)" "--permission-mode auto --rc p1"
 
+t "la session est publiée sous le nom de la fenêtre, pas un nom dérivé du dossier"
+has "$(startcmd p1)" "CLAUDE_CODE_SESSION_NAME=p1"
+
 t "1er lancement : pas de --continue (aucun historique)"
 hasnt "$(startcmd p1)" "--continue"
 
